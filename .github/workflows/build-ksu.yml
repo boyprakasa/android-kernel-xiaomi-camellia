@@ -1,0 +1,88 @@
+name: Build Camellia Kernel (KSU-Next)
+
+on:
+  workflow_dispatch:
+    inputs:
+      use_ksun:
+        description: 'Inject KernelSU-Next (legacy)'
+        required: true
+        type: boolean
+        default: true
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Checkout Kernel Source
+        uses: actions/checkout@v4
+        with:
+          ref: 4.19.cip
+          fetch-depth: 1
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev git curl wget zip unzip python3 cpio \
+            device-tree-compiler zstd aria2 liblz4-tool
+
+      - name: Download Toolchain (Neutron Clang)
+        run: |
+          mkdir -p $GITHUB_WORKSPACE/clang
+          cd $GITHUB_WORKSPACE/clang
+          curl -Lo clang.tar.zst "https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/05012024/neutron-clang-05012024.tar.zst"
+          tar -I zstd -xvf clang.tar.zst
+          rm -f clang.tar.zst
+
+      - name: Inject KernelSU-Next (legacy)
+        if: ${{ github.event.inputs.use_ksun == 'true' || github.event_name == 'workflow_dispatch' }}
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
+
+      - name: Enable KSU Configs in camellia_defconfig
+        run: |
+          cat << 'EOF' >> arch/arm64/configs/camellia_defconfig
+          CONFIG_KSU=y
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          EOF
+
+      - name: Build Kernel
+        run: |
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make O=out camellia_defconfig
+          make -j$(nproc --all) O=out \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LLVM=1 \
+            LLVM_IAS=1
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git $GITHUB_WORKSPACE/AnyKernel3
+          cd $GITHUB_WORKSPACE/AnyKernel3
+          rm -rf .git .github README.md
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' anykernel.sh
+          sed -i 's/block=\/dev\/block\/platform\/omap\/omap_hsmmc.0\/by-name\/boot;/block=auto;/g' anykernel.sh
+          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' anykernel.sh
+          if [ -f "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz-dtb" ]; then
+            cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz-dtb" .
+          elif [ -f "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz" ]; then
+            cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image.gz" .
+          else
+            cp "$GITHUB_WORKSPACE/out/arch/arm64/boot/Image" .
+          fi
+          zip -r9 "$GITHUB_WORKSPACE/Camellia-4.19-KSU-Next.zip" *
+
+      - name: Upload Kernel Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Camellia-4.19-KSU-Next
+          path: Camellia-4.19-KSU-Next.zip
